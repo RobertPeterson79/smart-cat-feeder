@@ -1,0 +1,156 @@
+# Bench test only. Load cat-feeder.yaml or cat-water.yaml before real use.
+# Works on a bare ESP32 for the battery test: "Starts counted" must not go up when you pull the plug.
+# On the feeder's breadboard it also turns the motor for 3 seconds, with no scales or food needed.
+
+esphome:
+  name: cat-bench-test
+  friendly_name: Cat Bench Test
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          id(starts) += 1;
+          global_preferences->sync();
+      - component.update: starts_s
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret cat_feeder_api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption: {}
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+
+debug:
+  update_interval: 60s
+
+globals:
+  - {id: starts, type: int, restore_value: true, initial_value: '0'}
+
+output:
+  - platform: ledc
+    id: servo_pwm
+    pin: GPIO18
+    channel: 0
+    frequency: 50Hz
+  - platform: ledc
+    id: gate_pwm
+    pin: GPIO21
+    channel: 1
+    frequency: 50Hz
+
+servo:
+  - {id: auger, output: servo_pwm, min_level: 5%, idle_level: 7.5%, max_level: 10%}
+  - {id: gate, output: gate_pwm, min_level: 5%, idle_level: 7.5%, max_level: 10%}
+
+switch:
+  - platform: gpio
+    id: motor_relay
+    pin: GPIO19
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+sensor:
+  - platform: template
+    name: Starts counted
+    id: starts_s
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return id(starts);
+  - platform: uptime
+    name: Running for
+    update_interval: 10s
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: Reason for last start
+
+binary_sensor:
+  - platform: gpio
+    pin: {number: GPIO35, inverted: true}
+    id: guard_open
+    name: Guard open
+    device_class: opening
+    on_press:
+      - script.stop: turn_motor
+      - switch.turn_off: motor_relay
+      - lambda: |-
+          id(auger).write(0.0f);
+          id(auger).detach();
+  - platform: gpio
+    pin: GPIO36
+    name: Power at motor
+    device_class: power
+    filters:
+      - delayed_on_off: 50ms
+
+script:
+  - id: turn_motor
+    parameters:
+      speed: float
+    mode: single
+    then:
+      - if:
+          condition:
+            binary_sensor.is_off: guard_open
+          then:
+            - switch.turn_on: motor_relay
+            - delay: 300ms
+            - lambda: id(auger).write(speed);
+            - delay: 3s
+            - lambda: |-
+                id(auger).write(0.0f);
+                id(auger).detach();
+            - delay: 300ms
+            - switch.turn_off: motor_relay
+  - id: move_gate
+    parameters:
+      place: float
+    mode: restart
+    then:
+      - lambda: id(gate).write(place);
+      - delay: 1s
+      - lambda: id(gate).detach();
+
+button:
+  - platform: template
+    name: Turn motor 3 seconds
+    on_press:
+      - script.execute: {id: turn_motor, speed: 0.4}
+  - platform: template
+    name: Reverse motor 3 seconds
+    on_press:
+      - script.execute: {id: turn_motor, speed: -0.4}
+  - platform: template
+    name: Gate one way
+    on_press:
+      - script.execute: {id: move_gate, place: 1.0}
+  - platform: template
+    name: Gate other way
+    on_press:
+      - script.execute: {id: move_gate, place: -1.0}
+  - platform: template
+    name: Gate center
+    on_press:
+      - script.execute: {id: move_gate, place: 0.0}
+  - platform: template
+    name: Set start count to zero
+    on_press:
+      - lambda: |-
+          id(starts) = 0;
+          global_preferences->sync();
+      - component.update: starts_s

@@ -1,0 +1,170 @@
+# Home Assistant package: phone alerts for both dispensers.
+# Copy to /config/packages/ and have this in configuration.yaml:
+#   homeassistant:
+#     packages: !include_dir_named packages
+# Replace notify.mobile_app_your_phone with your own phone's notify action.
+# Check the entity names under Settings > Devices after adding both devices.
+
+automation:
+  - id: cat_dispensers_low
+    alias: "Cats: food or water nearly empty"
+    triggers:
+      - trigger: state
+        entity_id: [binary_sensor.cat_feeder_food_low, binary_sensor.cat_water_water_low]
+        to: "on"
+      # A second reminder each evening for as long as it stays low.
+      - trigger: time
+        at: "18:30:00"
+    conditions:
+      - condition: or
+        conditions:
+          - {condition: state, entity_id: binary_sensor.cat_feeder_food_low, state: "on"}
+          - {condition: state, entity_id: binary_sensor.cat_water_water_low, state: "on"}
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Cat food or water is running low"
+          message: >-
+            Food {{ states('sensor.cat_feeder_food_level') }}% ({{ states('sensor.cat_feeder_food_ratio') }}).
+            Water {{ states('sensor.cat_water_water_level') }}% ({{ states('sensor.cat_water_water_ratio') }}).
+
+  - id: cat_dispensers_problem
+    alias: "Cats: feeder or water problem"
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id:
+          - binary_sensor.cat_feeder_jammed
+          - binary_sensor.cat_feeder_meal_problem
+          - binary_sensor.cat_feeder_right_bowl_missing
+          - binary_sensor.cat_feeder_left_bowl_missing
+          - binary_sensor.cat_feeder_scale_fault
+          - binary_sensor.cat_feeder_motor_relay_fault
+          - binary_sensor.cat_water_pump_problem
+          - binary_sensor.cat_water_leak
+          - binary_sensor.cat_water_bowl_missing
+          - binary_sensor.cat_water_scale_fault
+          - binary_sensor.cat_water_pump_relay_fault
+        to: "on"
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "{{ trigger.to_state.name }}"
+          message: >-
+            {% if 'cat_feeder' in trigger.entity_id %}{{ states('sensor.cat_feeder_last_feed_result') }}
+            {% else %}{{ states('sensor.cat_water_last_refill_result') }}{% endif %}
+          data: {priority: high, ttl: 0}
+
+  - id: cat_dispensers_offline
+    alias: "Cats: dispenser offline"
+    triggers:
+      - trigger: state
+        entity_id: [sensor.cat_feeder_dispensed_today, sensor.cat_water_pumped_today]
+        to: "unavailable"
+        for: "00:10:00"
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Cat dispenser offline"
+          message: "{{ trigger.to_state.name }} has been offline for 10 minutes. Check that it has power."
+          data: {priority: high, ttl: 0}
+
+  - id: cat_dispensers_cleaning_left_on
+    alias: "Cats: cleaning mode left on"
+    triggers:
+      - trigger: state
+        entity_id: [switch.cat_feeder_cleaning_mode, switch.cat_water_cleaning_mode]
+        to: "on"
+        for: "01:00:00"
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Cleaning mode is still on"
+          message: "{{ trigger.to_state.name }}: nothing will be dispensed until you turn it off."
+
+  - id: cat_dispensers_on_batteries
+    alias: "Cats: running on battery"
+    triggers:
+      - trigger: state
+        entity_id: [binary_sensor.cat_feeder_running_on_battery, binary_sensor.cat_water_running_on_battery]
+        to: "on"
+        for: "00:05:00"
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Cat dispenser on battery"
+          message: "{{ trigger.to_state.name }}. It should last about a day. Check the USB cable and outlet."
+
+  - id: cat_dispensers_cleaning_due
+    alias: "Cats: water change and washing reminders"
+    triggers:
+      - trigger: time
+        at: "18:00:00"
+    conditions:
+      - condition: or
+        conditions:
+          - {condition: state, entity_id: binary_sensor.cat_feeder_wash_due, state: "on"}
+          - {condition: state, entity_id: binary_sensor.cat_water_water_change_due, state: "on"}
+          - {condition: state, entity_id: binary_sensor.cat_water_wash_due, state: "on"}
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Cat dispenser care"
+          message: >-
+            {% if is_state('binary_sensor.cat_water_water_change_due', 'on') %}Change the water. {% endif %}
+            {% if is_state('binary_sensor.cat_water_wash_due', 'on') %}Wash the water unit. {% endif %}
+            {% if is_state('binary_sensor.cat_feeder_wash_due', 'on') %}Wash the feeder.{% endif %}
+
+  - id: cat_dispensers_backup_test
+    alias: "Cats: test the backup batteries"
+    triggers:
+      - trigger: state
+        entity_id: [binary_sensor.cat_feeder_backup_test_due, binary_sensor.cat_water_backup_test_due]
+        to: "on"
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Time to test the backup battery and cut-offs"
+          message: "{{ trigger.to_state.name }}. Unplug it for 10 minutes and check it stays online, do the cut-off tests in the build steps, then press Backup tested."
+
+  - id: cat_dispensers_battery_low
+    alias: "Cats: backup battery running out"
+    triggers:
+      - trigger: state
+        entity_id: [binary_sensor.cat_feeder_battery_low, binary_sensor.cat_water_battery_low]
+        to: "on"
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Backup battery is running out"
+          message: >-
+            Feeder about {{ states('sensor.cat_feeder_battery_level_estimate') }}%,
+            water about {{ states('sensor.cat_water_battery_level_estimate') }}%. These are estimates.
+          data: {priority: high, ttl: 0}
+
+  - id: cat_dispensers_feeder_open
+    alias: "Cats: feeder left open"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.cat_feeder_feeder_open
+        to: "on"
+        for: "00:10:00"
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Feeder is open"
+          message: "The lid or chutes are off, or the lid is turned around. No meals will be served."
+          data: {priority: high, ttl: 0}
+
+  - id: cat_dispensers_meter_fault
+    alias: "Cats: battery meter not reading"
+    triggers:
+      - trigger: state
+        entity_id: [binary_sensor.cat_feeder_battery_meter_fault, binary_sensor.cat_water_battery_meter_fault]
+        to: "on"
+        for: "00:05:00"
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: "Battery meter not reading"
+          message: "{{ trigger.to_state.name }}. The battery level can't be estimated until it's fixed."

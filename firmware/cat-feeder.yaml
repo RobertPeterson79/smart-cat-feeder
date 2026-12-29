@@ -1,0 +1,867 @@
+# Cat feeder: ESP32 DevKit V1 (30-pin), ESPHome.
+# Portions are measured by the weight that leaves the hopper, one bowl at a time:
+# a gate sends the food right, then left. Left and right are as seen from the front.
+# Nothing is dispensed until both scales are calibrated and a meal is switched on.
+
+esphome:
+  name: cat-feeder
+  friendly_name: Cat Feeder
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+# reboot_timeout 0s: losing Wi-Fi or Home Assistant must not restart the board,
+# because a restart without a network loses the clock and meals would be missed.
+api:
+  encryption:
+    key: !secret cat_feeder_api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption: {}  # uses the api key above
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+
+time:
+  - platform: homeassistant
+    id: house_clock
+    on_time:
+      - seconds: 0
+        minutes: 0
+        hours: 0
+        then:
+          - lambda: |-
+              // Running average of daily use, for the days-left estimate.
+              float used = id(today_g);
+              if (used > 1.0f) id(avg_g) = id(avg_g) < 1.0f ? used : 0.7f * id(avg_g) + 0.3f * used;
+              id(today_g) = 0;
+
+# Power meter on the backup battery's output. The battery reports nothing itself,
+# so its level is estimated from the energy it has given out.
+i2c:
+  sda: GPIO13
+  scl: GPIO4
+
+globals:
+  - {id: batt_wh, type: float, restore_value: true, initial_value: '20'}
+  - {id: outage_wh, type: float, restore_value: true, initial_value: '0'}
+  - {id: was_on_batt, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: avg_w, type: float, initial_value: '0.8'}
+  - {id: mains_s, type: uint32_t, initial_value: '0'}
+  - {id: test_day, type: int, restore_value: true, initial_value: '0'}
+  - {id: wash_day, type: int, restore_value: true, initial_value: '0'}
+  - {id: store_zero, type: float, restore_value: true, initial_value: '0'}
+  - {id: store_k, type: float, restore_value: true, initial_value: '429'}
+  - {id: store_cal, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: right_zero, type: float, restore_value: true, initial_value: '0'}
+  - {id: left_zero, type: float, restore_value: true, initial_value: '0'}
+  - {id: right_k, type: float, restore_value: true, initial_value: '859'}
+  - {id: left_k, type: float, restore_value: true, initial_value: '859'}
+  - {id: right_cal, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: left_cal, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: today_g, type: float, restore_value: true, initial_value: '0'}
+  - {id: avg_g, type: float, restore_value: true, initial_value: '0'}
+  - {id: store_seen, type: uint32_t, initial_value: '0'}
+  - {id: right_seen, type: uint32_t, initial_value: '0'}
+  - {id: left_seen, type: uint32_t, initial_value: '0'}
+  # 0 idle, 1 choose bowl, 2 gate moving, 3 feeding, 4 reversing, 5 settling, 6 gate returning
+  - {id: phase, type: int, initial_value: '0'}
+  # 0 right bowl, 1 left bowl
+  - {id: side, type: int, initial_value: '0'}
+  - {id: right_g, type: float, initial_value: '0'}
+  - {id: left_g, type: float, initial_value: '0'}
+  - {id: start_g, type: float, initial_value: '0'}
+  - {id: prog_g, type: float, initial_value: '0'}
+  - {id: this_start_g, type: float, initial_value: '0'}
+  - {id: other_start_g, type: float, initial_value: '0'}
+  - {id: run_ms, type: uint32_t, initial_value: '0'}
+  - {id: prog_ms, type: uint32_t, initial_value: '0'}
+  - {id: phase_ms, type: uint32_t, initial_value: '0'}
+  - {id: tries, type: int, initial_value: '0'}
+  - {id: topups, type: int, initial_value: '0'}
+  - {id: had_problem, type: bool, initial_value: 'false'}
+  - {id: had_jam, type: bool, initial_value: 'false'}
+  - {id: note, type: std::string, initial_value: '""'}
+  # A jam blocks feeding until someone presses Clear alerts, even through a restart.
+  - {id: jam_flag, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: relay_flag, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: guard_test, type: bool, initial_value: 'false'}
+  - {id: stray_s, type: int, initial_value: '0'}
+  - {id: stuck_n, type: int, initial_value: '0'}
+  - {id: dead_n, type: int, initial_value: '0'}
+  - {id: meal_flag, type: bool, initial_value: 'false'}
+
+output:
+  - platform: ledc
+    id: servo_pwm
+    pin: GPIO18
+    channel: 0
+    frequency: 50Hz
+  - platform: ledc
+    id: gate_pwm
+    pin: GPIO21
+    channel: 1
+    frequency: 50Hz
+
+  - platform: ledc
+    id: light_pwm
+    pin: GPIO22
+    # Channels 0 and 1 share the servos' 50 Hz timer, so the light uses another.
+    channel: 2
+    frequency: 1000Hz
+
+# Soft light at the bowl that fades up when a cat comes near.
+light:
+  - platform: monochromatic
+    name: Cat light
+    id: cat_light
+    output: light_pwm
+    default_transition_length: 1500ms
+    restore_mode: ALWAYS_OFF
+
+# Continuous-rotation servo: 1.0 to 2.0 ms pulses, 1.5 ms is stop.
+servo:
+  - id: auger
+    output: servo_pwm
+    min_level: 5%
+    idle_level: 7.5%
+    max_level: 10%
+  # Gate: upright in the middle, about 45 degrees to either side.
+  - id: gate
+    output: gate_pwm
+    min_level: 5%
+    idle_level: 7.5%
+    max_level: 10%
+
+status_led:
+  pin: GPIO2
+
+sensor:
+  - platform: hx711
+    id: store_raw
+    internal: true
+    dout_pin: GPIO32
+    clk_pin: GPIO33
+    gain: 128
+    update_interval: 200ms
+    filters:
+      - median: {window_size: 5, send_every: 1, send_first_at: 1}
+    on_value:
+      - lambda: id(store_seen) = millis();
+  - platform: hx711
+    id: right_raw
+    internal: true
+    dout_pin: GPIO25
+    clk_pin: GPIO26
+    gain: 128
+    update_interval: 200ms
+    filters:
+      - median: {window_size: 5, send_every: 1, send_first_at: 1}
+    on_value:
+      - lambda: id(right_seen) = millis();
+  - platform: hx711
+    id: left_raw
+    internal: true
+    dout_pin: GPIO16
+    clk_pin: GPIO17
+    gain: 128
+    update_interval: 200ms
+    filters:
+      - median: {window_size: 5, send_every: 1, send_first_at: 1}
+    on_value:
+      - lambda: id(left_seen) = millis();
+
+  - platform: template
+    name: Food left
+    id: store_w
+    unit_of_measurement: g
+    device_class: weight
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (!id(store_cal) || isnan(id(store_raw).state) || millis() - id(store_seen) > 3000) return NAN;
+      return (id(store_raw).state - id(store_zero)) / id(store_k);
+  - platform: template
+    name: Food level
+    id: store_pct
+    unit_of_measurement: '%'
+    icon: mdi:food-drumstick
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (isnan(id(store_w).state)) return NAN;
+      return std::clamp(100.0f * id(store_w).state / id(full_g).state, 0.0f, 100.0f);
+  - platform: template
+    name: Food in right bowl
+    id: right_w
+    unit_of_measurement: g
+    device_class: weight
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (!id(right_cal) || isnan(id(right_raw).state) || millis() - id(right_seen) > 3000) return NAN;
+      return (id(right_raw).state - id(right_zero)) / id(right_k);
+  - platform: template
+    name: Food in left bowl
+    id: left_w
+    unit_of_measurement: g
+    device_class: weight
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (!id(left_cal) || isnan(id(left_raw).state) || millis() - id(left_seen) > 3000) return NAN;
+      return (id(left_raw).state - id(left_zero)) / id(left_k);
+  - platform: template
+    name: Dispensed today
+    unit_of_measurement: g
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(today_g);
+  - platform: template
+    name: Days of food left
+    unit_of_measurement: d
+    icon: mdi:calendar-clock
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: |-
+      if (id(avg_g) < 1.0f || isnan(id(store_w).state)) return NAN;
+      return std::max(0.0f, id(store_w).state) / id(avg_g);
+
+  - platform: template
+    name: Days since last wash
+    id: wash_age
+    unit_of_measurement: d
+    icon: mdi:broom
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      auto t = id(house_clock).now();
+      if (!t.is_valid()) return NAN;
+      int day = t.timestamp / 86400;
+      if (id(wash_day) == 0) id(wash_day) = day;
+      return day - id(wash_day);
+
+  - platform: template
+    name: Days since backup test
+    id: test_age
+    unit_of_measurement: d
+    icon: mdi:battery-check
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      auto t = id(house_clock).now();
+      if (!t.is_valid()) return NAN;
+      int day = t.timestamp / 86400;
+      if (id(test_day) == 0) id(test_day) = day;
+      return day - id(test_day);
+  - platform: ina226
+    address: 0x40
+    shunt_resistance: 0.01 ohm
+    max_current: 5A
+    update_interval: 1s
+    current: {id: batt_a, internal: true}
+    power: {id: batt_p, internal: true}
+  - platform: template
+    name: Battery level (estimate)
+    id: batt_pct
+    unit_of_measurement: '%'
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      if (isnan(id(batt_p).state)) return NAN;
+      return std::clamp(100.0f * id(batt_wh) / id(batt_full).state, 0.0f, 100.0f);
+  - platform: template
+    name: Battery time left (estimate)
+    unit_of_measurement: h
+    icon: mdi:battery-clock
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      if (isnan(id(batt_p).state) || id(avg_w) < 0.05f) return NAN;
+      return id(batt_wh) / id(avg_w);
+  # After a full run-down test, copy this figure into "Battery usable energy".
+  - platform: template
+    name: Energy used in last outage
+    unit_of_measurement: Wh
+    icon: mdi:lightning-bolt
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: return id(outage_wh);
+
+text_sensor:
+  - platform: template
+    name: Food ratio
+    icon: mdi:scale-balance
+    update_interval: 10s
+    lambda: |-
+      if (isnan(id(store_w).state)) return std::string("Not calibrated or scale fault");
+      char b[48];
+      snprintf(b, sizeof(b), "%.0f of %.0f g", std::max(0.0f, id(store_w).state), id(full_g).state);
+      return std::string(b);
+  - platform: template
+    name: Last feed result
+    id: result_txt
+    icon: mdi:message-text
+
+binary_sensor:
+  - platform: template
+    name: Food low
+    device_class: problem
+    lambda: |-
+      if (isnan(id(store_pct).state)) return {};
+      return id(store_pct).state <= id(low_pct).state;
+    filters:
+      - delayed_on: 60s
+      - delayed_off: 60s
+  - platform: template
+    name: Jammed
+    device_class: problem
+    lambda: return id(jam_flag);
+  - platform: template
+    name: Meal problem
+    device_class: problem
+    lambda: return id(meal_flag);
+  - platform: template
+    name: Right bowl missing
+    device_class: problem
+    lambda: |-
+      if (isnan(id(right_w).state)) return {};
+      return id(right_w).state < -id(missing_g).state;
+    filters:
+      - delayed_on: 60s
+  - platform: template
+    name: Left bowl missing
+    device_class: problem
+    lambda: |-
+      if (isnan(id(left_w).state)) return {};
+      return id(left_w).state < -id(missing_g).state;
+    filters:
+      - delayed_on: 60s
+  - platform: template
+    name: Scale fault
+    device_class: problem
+    lambda: |-
+      return millis() - id(store_seen) > 10000 ||
+             millis() - id(right_seen) > 10000 || millis() - id(left_seen) > 10000;
+  - platform: gpio
+    pin: GPIO23
+    name: Cat nearby
+    device_class: motion
+    filters:
+      - delayed_off: 20s
+    on_press:
+      - if:
+          condition: {switch.is_on: auto_light}
+          then:
+            - light.turn_on: {id: cat_light, brightness: !lambda 'return (id(on_batt).state ? std::min(10.0f, id(light_pct).state) : id(light_pct).state) / 100.0f;'}
+    on_release:
+      - if:
+          condition: {switch.is_on: auto_light}
+          then:
+            - light.turn_off: {id: cat_light, transition_length: 4s}
+  - platform: template
+    name: Wash due
+    icon: mdi:broom
+    lambda: |-
+      if (isnan(id(wash_age).state)) return {};
+      return id(wash_age).state >= id(wash_every).state;
+  - platform: template
+    name: Battery low
+    device_class: problem
+    lambda: |-
+      if (isnan(id(batt_pct).state)) return {};
+      return id(on_batt).state && id(batt_pct).state < 25.0f;
+  - platform: template
+    name: Battery meter fault
+    device_class: problem
+    lambda: return isnan(id(batt_p).state);
+    filters:
+      - delayed_on: 60s
+  # The battery reports nothing itself, so it needs a hand test every three months.
+  - platform: template
+    name: Backup test due
+    icon: mdi:battery-check
+    lambda: |-
+      if (isnan(id(test_age).state)) return {};
+      return id(test_age).state >= 90;
+  # USB power is read through a 10k/15k divider; low means the backup battery is in use.
+  - platform: gpio
+    pin: {number: GPIO34, inverted: true}
+    name: Running on battery
+    id: on_batt
+    device_class: problem
+    filters:
+      - delayed_on: 5s
+      - delayed_off: 5s
+  # Reads the voltage at the motor itself, after its relay.
+  - platform: gpio
+    pin: GPIO36
+    id: motor_live
+    internal: true
+    filters:
+      - delayed_on: 50ms
+      - delayed_off: 50ms
+  # High when all six guard switches are closed: four on the lid, two on the chutes. GPIO35 has no pull-up of its own.
+  - platform: gpio
+    pin: {number: GPIO35, inverted: true}
+    id: guard_open
+    name: Feeder open
+    device_class: opening
+    filters:
+      - delayed_off: 200ms
+    on_press:
+      # During a guard test the relay stays driven, to prove that the switches alone drop it.
+      - lambda: if (!id(guard_test)) id(motor_relay).turn_off();
+  - platform: template
+    name: Motor relay fault
+    device_class: problem
+    lambda: return id(relay_flag);
+  # Back button: a short press gives a snack, holding for 3 seconds toggles cleaning mode.
+  - platform: gpio
+    pin: {number: GPIO27, mode: {input: true, pullup: true}, inverted: true}
+    id: back_button
+    internal: true
+    filters:
+      - delayed_on_off: 30ms
+    on_click:
+      - min_length: 50ms
+        max_length: 1s
+        then:
+          - script.execute: {id: start_feed, grams: !lambda 'return id(snack_g).state;'}
+      - min_length: 3s
+        max_length: 10s
+        then:
+          - switch.toggle: cleaning
+
+switch:
+  # Relay that feeds the auger motor. The lid and chute switches are wired in series with its
+  # coil, so opening either cuts the motor without any help from this program.
+  - platform: gpio
+    id: motor_relay
+    pin: GPIO19
+    internal: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    name: Cleaning mode
+    id: cleaning
+    icon: mdi:broom
+    optimistic: true
+    # The nose only comes off with the gate upright.
+    on_turn_on:
+      - lambda: |-
+          id(guard_test) = false;
+          id(run_guard_test).stop();
+          id(motor_relay).turn_off();
+          if (id(phase) == 0) id(gate).write(0.0f);
+      - delay: 1s
+      - lambda: if (id(phase) == 0) id(gate).detach();
+    # Kept through a power cut, so the auger cannot start while the feeder is apart.
+    restore_mode: RESTORE_DEFAULT_OFF
+  - {platform: template, name: Light follows cats, id: auto_light, icon: mdi:cat, optimistic: true, restore_mode: RESTORE_DEFAULT_ON}
+  - {platform: template, name: Reverse auger, id: auger_rev, icon: mdi:rotate-3d-variant, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF, entity_category: config}
+  - {platform: template, name: Swap gate direction, id: gate_swap, icon: mdi:swap-horizontal, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF, entity_category: config}
+  - {platform: template, name: Meal 1 on, id: meal1_on, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, name: Meal 2 on, id: meal2_on, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, name: Meal 3 on, id: meal3_on, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+
+number:
+  - {platform: template, name: Meal 1 portion, id: meal1_g, unit_of_measurement: g, min_value: 5, max_value: 100, step: 1, initial_value: 55, optimistic: true, restore_value: true, mode: box}
+  - {platform: template, name: Meal 2 portion, id: meal2_g, unit_of_measurement: g, min_value: 5, max_value: 100, step: 1, initial_value: 55, optimistic: true, restore_value: true, mode: box}
+  - {platform: template, name: Meal 3 portion, id: meal3_g, unit_of_measurement: g, min_value: 5, max_value: 100, step: 1, initial_value: 20, optimistic: true, restore_value: true, mode: box}
+  # Meal portions are for both cats together; this is how much of each goes right.
+  - {platform: template, name: Right bowl share, id: right_share, unit_of_measurement: '%', min_value: 0, max_value: 100, step: 5, initial_value: 50, optimistic: true, restore_value: true, mode: box}
+  - {platform: template, name: Snack portion, id: snack_g, unit_of_measurement: g, min_value: 10, max_value: 30, step: 1, initial_value: 10, optimistic: true, restore_value: true, mode: box}
+  - {platform: template, name: Daily maximum, id: max_day_g, unit_of_measurement: g, min_value: 10, max_value: 300, step: 5, initial_value: 130, optimistic: true, restore_value: true, mode: box}
+  - {platform: template, name: Skip a bowl that holds, id: bowl_full_g, unit_of_measurement: g, min_value: 10, max_value: 100, step: 5, initial_value: 40, optimistic: true, restore_value: true, mode: box}
+  - {platform: template, name: Wash every, id: wash_every, unit_of_measurement: d, min_value: 1, max_value: 60, step: 1, initial_value: 14, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Battery usable energy, id: batt_full, unit_of_measurement: Wh, min_value: 5, max_value: 60, step: 0.5, initial_value: 20, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Cat light brightness, id: light_pct, unit_of_measurement: '%', min_value: 5, max_value: 100, step: 5, initial_value: 30, optimistic: true, restore_value: true, entity_category: config}
+  - {platform: template, name: Full hopper weight, id: full_g, unit_of_measurement: g, min_value: 500, max_value: 5000, step: 10, initial_value: 2500, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Low food alert at, id: low_pct, unit_of_measurement: '%', min_value: 5, max_value: 50, step: 1, initial_value: 15, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Bowl missing below, id: missing_g, unit_of_measurement: g, min_value: 20, max_value: 500, step: 5, initial_value: 60, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Auger speed, id: speed_pct, unit_of_measurement: '%', min_value: 15, max_value: 100, step: 5, initial_value: 40, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Calibration weight, id: cal_g, unit_of_measurement: g, min_value: 100, max_value: 5000, step: 1, initial_value: 1000, optimistic: true, restore_value: true, mode: box, entity_category: config}
+
+datetime:
+  - platform: template
+    type: time
+    name: Meal 1 time
+    time_id: house_clock
+    optimistic: true
+    restore_value: true
+    initial_value: "07:00:00"
+    on_time:
+      - if:
+          condition: {switch.is_on: meal1_on}
+          then:
+            - script.execute: {id: start_feed, grams: !lambda 'return id(meal1_g).state;'}
+  - platform: template
+    type: time
+    name: Meal 2 time
+    time_id: house_clock
+    optimistic: true
+    restore_value: true
+    initial_value: "18:00:00"
+    on_time:
+      - if:
+          condition: {switch.is_on: meal2_on}
+          then:
+            - script.execute: {id: start_feed, grams: !lambda 'return id(meal2_g).state;'}
+  - platform: template
+    type: time
+    name: Meal 3 time
+    time_id: house_clock
+    optimistic: true
+    restore_value: true
+    initial_value: "12:00:00"
+    on_time:
+      - if:
+          condition: {switch.is_on: meal3_on}
+          then:
+            - script.execute: {id: start_feed, grams: !lambda 'return id(meal3_g).state;'}
+
+button:
+  - platform: template
+    name: Feed snack now
+    icon: mdi:food
+    on_press:
+      - script.execute: {id: start_feed, grams: !lambda 'return id(snack_g).state;'}
+  - platform: template
+    name: Feeder washed
+    icon: mdi:check
+    on_press:
+      - lambda: |-
+          auto t = id(house_clock).now();
+          if (t.is_valid()) id(wash_day) = t.timestamp / 86400;
+      - component.update: wash_age
+  - platform: template
+    name: Backup tested
+    icon: mdi:battery-check
+    on_press:
+      - lambda: |-
+          auto t = id(house_clock).now();
+          if (t.is_valid()) id(test_day) = t.timestamp / 86400;
+      - component.update: test_age
+  # Holds the relay in for three minutes without turning the auger, to test both guard switches.
+  - platform: template
+    name: Guard test
+    icon: mdi:shield-check
+    on_press:
+      - script.execute: run_guard_test
+  - platform: template
+    name: Clear alerts
+    icon: mdi:bell-off
+    on_press:
+      - lambda: id(jam_flag) = false; id(meal_flag) = false; id(relay_flag) = false; id(stray_s) = 0; global_preferences->sync();
+  - platform: template
+    name: Set hopper as full
+    entity_category: config
+    on_press:
+      - lambda: |-
+          float w = id(store_w).state;
+          if (!isnan(w) && w >= 500 && w <= 5000) id(full_g).make_call().set_value(roundf(w / 10) * 10).perform();
+  - platform: template
+    name: "Hopper scale: zero (empty hopper on)"
+    entity_category: config
+    on_press:
+      - lambda: if (!isnan(id(store_raw).state)) id(store_zero) = id(store_raw).state;
+  - platform: template
+    name: "Hopper scale: calibrate (weight added)"
+    entity_category: config
+    on_press:
+      - lambda: |-
+          float d = id(store_raw).state - id(store_zero);
+          if (isnan(d) || fabsf(d) < 10000) { id(result_txt).publish_state("Hopper calibration failed: no weight seen"); return; }
+          id(store_k) = d / id(cal_g).state;
+          id(store_cal) = true;
+          id(result_txt).publish_state("Hopper scale calibrated");
+  - platform: template
+    name: "Right bowl scale: zero (empty bowl on)"
+    entity_category: config
+    on_press:
+      - lambda: if (!isnan(id(right_raw).state)) id(right_zero) = id(right_raw).state;
+  - platform: template
+    name: "Left bowl scale: zero (empty bowl on)"
+    entity_category: config
+    on_press:
+      - lambda: if (!isnan(id(left_raw).state)) id(left_zero) = id(left_raw).state;
+  - platform: template
+    name: "Right bowl scale: calibrate (weight added)"
+    entity_category: config
+    on_press:
+      - lambda: |-
+          float d = id(right_raw).state - id(right_zero);
+          if (isnan(d) || fabsf(d) < 10000) { id(result_txt).publish_state("Right bowl calibration failed: no weight seen"); return; }
+          id(right_k) = d / id(cal_g).state;
+          id(right_cal) = true;
+          id(result_txt).publish_state("Right bowl scale calibrated");
+  - platform: template
+    name: "Left bowl scale: calibrate (weight added)"
+    entity_category: config
+    on_press:
+      - lambda: |-
+          float d = id(left_raw).state - id(left_zero);
+          if (isnan(d) || fabsf(d) < 10000) { id(result_txt).publish_state("Left bowl calibration failed: no weight seen"); return; }
+          id(left_k) = d / id(cal_g).state;
+          id(left_cal) = true;
+          id(result_txt).publish_state("Left bowl scale calibrated");
+
+script:
+  - id: run_guard_test
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return id(phase) == 0 && !id(guard_open).state && !id(cleaning).state && !id(relay_flag);
+          then:
+            - lambda: |-
+                id(auger).detach();
+                id(guard_test) = true;
+                id(motor_relay).turn_on();
+                id(result_txt).publish_state("Guard test running, lift the lid, then the chutes");
+            - delay: 180s
+            - lambda: |-
+                id(motor_relay).turn_off();
+                id(guard_test) = false;
+                id(result_txt).publish_state("Guard test finished");
+          else:
+            - lambda: id(result_txt).publish_state("Guard test not started. Close the lid and chutes, turn cleaning mode off, and clear any alerts");
+  - id: start_feed
+    parameters:
+      grams: float
+    mode: single
+    then:
+      - lambda: |-
+          if (id(phase) != 0) return;
+          auto refuse = [](const char *why) {
+            id(meal_flag) = true;
+            id(result_txt).publish_state(std::string("Not fed: ") + why);
+          };
+          uint32_t now = millis();
+          if (id(cleaning).state) { refuse("cleaning mode is on"); return; }
+          if (id(guard_test)) { refuse("guard test is running"); return; }
+          if (id(relay_flag)) { refuse("motor relay fault"); return; }
+          if (id(jam_flag)) { refuse("clear the jam, then press Clear alerts"); return; }
+          if (id(guard_open).state) { refuse("lid or chutes are off"); return; }
+          if (!id(store_cal) || !id(right_cal) || !id(left_cal)) { refuse("scales not calibrated"); return; }
+          if (isnan(id(store_raw).state) || now - id(store_seen) > 3000) { refuse("hopper scale fault"); return; }
+          if ((id(store_raw).state - id(store_zero)) / id(store_k) < -60.0f) { refuse("hopper is missing"); return; }
+          if (id(today_g) + grams > id(max_day_g).state) { refuse("daily maximum reached"); return; }
+          id(right_g) = grams * id(right_share).state / 100.0f;
+          id(left_g) = grams - id(right_g);
+          id(note) = "";
+          id(had_problem) = id(had_jam) = false;
+          id(side) = 0;
+          id(phase_ms) = now;
+          id(phase) = 1;
+
+interval:
+  - interval: 10s
+    then:
+      - lambda: |-
+          const float p = id(batt_p).state;
+          if (isnan(p) || !id(on_batt).has_state()) return;
+          id(avg_w) = 0.95f * id(avg_w) + 0.05f * std::max(0.0f, p);
+          const float full = id(batt_full).state;
+          if (id(on_batt).state) {
+            if (!id(was_on_batt)) id(outage_wh) = 0;
+            const float used = std::max(0.0f, p) * 10.0f / 3600.0f;
+            id(outage_wh) += used;
+            id(batt_wh) = std::max(0.0f, id(batt_wh) - used);
+            id(mains_s) = 0;
+          } else {
+            // Charging can't be measured: count up at about 3 W, and call it full after 10 hours.
+            id(mains_s) += 10;
+            id(batt_wh) = id(mains_s) >= 36000 ? full : std::min(full, id(batt_wh) + 3.0f * 10.0f / 3600.0f);
+          }
+          id(was_on_batt) = id(on_batt).state;
+  - interval: 200ms
+    then:
+      - lambda: |-
+          if (id(phase) == 0) return;
+          const uint32_t now = millis();
+          const int s = id(side);
+          const char *name = s == 0 ? "Right" : "Left";
+          const float portion = s == 0 ? id(right_g) : id(left_g);
+          const float fast = (id(auger_rev).state ? -1.0f : 1.0f) * id(speed_pct).state / 100.0f;
+          const float w = (id(store_raw).state - id(store_zero)) / id(store_k);
+          const float right = (id(right_raw).state - id(right_zero)) / id(right_k);
+          const float left = (id(left_raw).state - id(left_zero)) / id(left_k);
+          const float here = s == 0 ? right : left;
+          const float other = s == 0 ? left : right;
+          const bool here_ok = !isnan(here) && now - (s == 0 ? id(right_seen) : id(left_seen)) <= 3000;
+
+          auto say = [&](const std::string &what) {
+            if (!id(note).empty()) id(note) += "; ";
+            id(note) += what;
+          };
+          auto next_bowl = [&]() { id(motor_relay).turn_off(); id(side) = s + 1; id(phase) = 1; id(phase_ms) = now; };
+          // Stop everything, count what left the hopper, and put the gate upright.
+          auto finish = [&](float got, const char *why, bool jam) {
+            id(auger).write(0.0f);
+            id(auger).detach();
+            id(motor_relay).turn_off();
+            got = std::max(0.0f, got);
+            id(today_g) += got;
+            if (why != nullptr) {
+              char b[96];
+              snprintf(b, sizeof(b), "%s bowl stopped after %.0f of %.0f g: %s", name, got, portion, why);
+              say(b);
+              id(had_problem) = true;
+              if (jam) id(had_jam) = true;
+            }
+            id(gate).write(0.0f);
+            id(phase) = 6;
+            id(phase_ms) = now;
+          };
+
+          if (id(phase) == 6) {
+            if (now - id(phase_ms) < 1000) return;
+            id(gate).detach();
+            id(phase) = 0;
+            id(meal_flag) = id(had_problem);
+            if (id(had_jam)) { id(jam_flag) = true; global_preferences->sync(); }
+            id(result_txt).publish_state(id(note));
+            return;
+          }
+
+          const bool running = id(phase) >= 3;
+          const float so_far = running ? id(start_g) - id(prog_g) : 0.0f;
+          if (id(cleaning).state) { finish(so_far, "cleaning mode turned on", false); return; }
+          if (id(guard_open).state) { finish(so_far, "lid or chutes were opened", false); return; }
+          if (id(relay_flag)) { finish(so_far, "motor relay fault", false); return; }
+          if (running && id(dead_n) >= 5) { finish(so_far, "no power at the motor", false); return; }
+          if (w < -60.0f) { finish(so_far, "hopper is missing", false); return; }
+          if (isnan(w) || now - id(store_seen) > 3000) { finish(so_far, "hopper scale fault", false); return; }
+
+          if (id(phase) == 1) {
+            if (s > 1) { finish(0, nullptr, false); return; }
+            if (portion < 1.0f) { next_bowl(); return; }
+            std::string who(name);
+            if (!here_ok) { say(who + " bowl skipped: scale fault"); id(had_problem) = true; next_bowl(); return; }
+            if (here < -id(missing_g).state) { say(who + " bowl skipped: bowl missing"); id(had_problem) = true; next_bowl(); return; }
+            // Far more than a bowl can hold: a cat is standing on it. Wait up to 3 minutes.
+            if (here > 400.0f) {
+              if (now - id(phase_ms) > 180000) { say(who + " bowl skipped: a cat stayed on it"); id(had_problem) = true; next_bowl(); }
+              return;
+            }
+            // Leftovers are normal, so this raises no alert.
+            if (here >= id(bowl_full_g).state) { say(who + " bowl skipped: still has food"); next_bowl(); return; }
+            id(gate).write((s == 0) != id(gate_swap).state ? 1.0f : -1.0f);
+            // Power the motor well before it is told to turn.
+            id(motor_relay).turn_on();
+            id(phase) = 2;
+            id(phase_ms) = now;
+            return;
+          }
+
+          if (id(phase) == 2) {
+            if (now - id(phase_ms) < 800) return;
+            id(start_g) = id(prog_g) = w;
+            id(this_start_g) = here;
+            id(other_start_g) = other;
+            id(tries) = id(topups) = 0;
+            id(run_ms) = id(prog_ms) = now;
+            id(phase) = 3;
+            id(auger).write(fast);
+            return;
+          }
+
+          // Weight going up means a hand, a paw or a refill, so stop the auger.
+          if (w > id(prog_g) + 40.0f) { finish(so_far, "something pressed on the hopper", false); return; }
+          const float got = id(start_g) - w;
+          const bool empty = w < 0.02f * id(full_g).state;
+
+          if (id(phase) == 3) {
+            if (w <= id(prog_g) - 2.0f) { id(prog_g) = w; id(prog_ms) = now; }
+            if (got >= portion - 1.0f) {
+              id(auger).write(0.0f);
+              id(phase) = 5;
+              id(phase_ms) = now;
+            } else if (now - id(run_ms) > 120000) {
+              finish(got, empty ? "hopper empty" : "jammed", !empty);
+            } else if (now - id(prog_ms) > 6000) {
+              if (empty) { finish(got, "hopper empty", false); return; }
+              if (id(tries) >= 3) { finish(got, "jammed", true); return; }
+              id(tries)++;
+              id(auger).write(-fast);
+              id(phase) = 4;
+              id(phase_ms) = now;
+            } else if (portion - got < 5.0f) {
+              id(auger).write(fast * 0.5f);
+            }
+          } else if (id(phase) == 4) {
+            if (now - id(phase_ms) > 2000) {
+              id(auger).write(fast);
+              id(phase) = 3;
+              id(prog_ms) = now;
+            }
+          } else if (id(phase) == 5 && now - id(phase_ms) > 2500) {
+            // The scale has settled with the motor off: top up once or twice if short.
+            if (got < portion - 3.0f && id(topups) < 2) {
+              id(topups)++;
+              id(auger).write(fast * 0.5f);
+              id(phase) = 3;
+              id(prog_ms) = now;
+              return;
+            }
+            id(today_g) += std::max(0.0f, got);
+            char b[96];
+            const float arrived = here - id(this_start_g);
+            const float strayed = other - id(other_start_g);
+            if (here_ok && got >= 8.0f && arrived < 0.3f * got) {
+              // A cat on the other bowl also adds weight, so only a portion-sized gain counts.
+              const bool wrong = strayed > 0.6f * got && strayed < 1.5f * got;
+              id(had_problem) = true;
+              if (!wrong) id(had_jam) = true;
+              snprintf(b, sizeof(b), wrong ? "%s portion went to the other bowl (try Swap gate direction)"
+                                           : "%s bowl got too little: check its chute", name);
+            } else {
+              snprintf(b, sizeof(b), "%s bowl %.0f g", name, got);
+            }
+            say(b);
+            next_bowl();
+          }
+  # A steady motor-sized current while the relay should be off suggests its contact is stuck.
+  - interval: 1s
+    then:
+      - lambda: |-
+          const bool stray = id(phase) == 0 && !id(guard_test) && !isnan(id(batt_a).state) && id(batt_a).state > 0.7f;
+          id(stray_s) = stray ? id(stray_s) + 1 : 0;
+          if (id(stray_s) == 5) {
+            id(relay_flag) = true;
+            global_preferences->sync();
+            id(result_txt).publish_state("Motor draws current while it should be off. Switch off at the back");
+          }
+  # The motor pad must be dead whenever the relay is off or any guard switch is open.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          const bool relay = id(motor_relay).state;
+          const bool open = id(guard_open).state;
+          id(stuck_n) = id(motor_live).state && (!relay || open) ? id(stuck_n) + 1 : 0;
+          id(dead_n) = !id(motor_live).state && relay && !open ? id(dead_n) + 1 : 0;
+          if (id(stuck_n) >= 5 && !id(relay_flag)) {
+            id(relay_flag) = true;
+            id(guard_test) = false;
+            id(run_guard_test).stop();
+            id(auger).write(0.0f);
+            id(auger).detach();
+            id(motor_relay).turn_off();
+            global_preferences->sync();
+            id(result_txt).publish_state("Motor has power when it should not. Switch off at the back");
+          }

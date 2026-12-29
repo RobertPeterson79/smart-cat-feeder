@@ -1,0 +1,4 @@
+# Never upload real passwords or keys
+secrets.yaml
+**/secrets.yaml
+.esphome/

@@ -1,0 +1,79 @@
+# Dashboard > Edit > Add card > Manual, then paste this.
+type: vertical-stack
+cards:
+  - type: horizontal-stack
+    cards:
+      - type: gauge
+        entity: sensor.cat_feeder_food_level
+        name: Food
+        min: 0
+        max: 100
+        severity: {green: 35, yellow: 15, red: 0}
+      - type: gauge
+        entity: sensor.cat_water_water_level
+        name: Water
+        min: 0
+        max: 100
+        severity: {green: 40, yellow: 20, red: 0}
+  - type: entities
+    title: Feeder
+    entities:
+      - sensor.cat_feeder_food_ratio
+      - sensor.cat_feeder_days_of_food_left
+      - sensor.cat_feeder_food_in_right_bowl
+      - sensor.cat_feeder_food_in_left_bowl
+      - number.cat_feeder_right_bowl_share
+      - sensor.cat_feeder_dispensed_today
+      - sensor.cat_feeder_last_feed_result
+      - binary_sensor.cat_feeder_jammed
+      - binary_sensor.cat_feeder_running_on_battery
+      - sensor.cat_feeder_battery_level_estimate
+      - sensor.cat_feeder_battery_time_left_estimate
+      - sensor.cat_feeder_days_since_backup_test
+      - button.cat_feeder_backup_tested
+      - sensor.cat_feeder_days_since_last_wash
+      - button.cat_feeder_feeder_washed
+      - switch.cat_feeder_meal_1_on
+      - time.cat_feeder_meal_1_time
+      - number.cat_feeder_meal_1_portion
+      - switch.cat_feeder_meal_2_on
+      - time.cat_feeder_meal_2_time
+      - number.cat_feeder_meal_2_portion
+      - switch.cat_feeder_meal_3_on
+      - time.cat_feeder_meal_3_time
+      - number.cat_feeder_meal_3_portion
+      - button.cat_feeder_feed_snack_now
+      - switch.cat_feeder_light_follows_cats
+      - switch.cat_feeder_cleaning_mode
+      - binary_sensor.cat_feeder_feeder_open
+      - button.cat_feeder_guard_test
+      - button.cat_feeder_clear_alerts
+  - type: entities
+    title: Water
+    entities:
+      - sensor.cat_water_water_ratio
+      - sensor.cat_water_days_of_water_left
+      - sensor.cat_water_water_in_bowl
+      - sensor.cat_water_pumped_today
+      - sensor.cat_water_last_refill_result
+      - binary_sensor.cat_water_pump_problem
+      - binary_sensor.cat_water_leak
+      - binary_sensor.cat_water_running_on_battery
+      - sensor.cat_water_battery_level_estimate
+      - sensor.cat_water_battery_time_left_estimate
+      - sensor.cat_water_days_since_backup_test
+      - button.cat_water_backup_tested
+      - sensor.cat_water_days_since_fresh_water
+      - button.cat_water_water_changed
+      - sensor.cat_water_days_since_last_wash
+      - button.cat_water_water_unit_washed
+      - switch.cat_water_refill_when_low
+      - switch.cat_water_refill_1_on
+      - time.cat_water_refill_1_time
+      - switch.cat_water_refill_2_on
+      - time.cat_water_refill_2_time
+      - button.cat_water_refill_now
+      - switch.cat_water_light_follows_cats
+      - switch.cat_water_cleaning_mode
+      - button.cat_water_pump_cut_off_test
+      - button.cat_water_clear_alerts

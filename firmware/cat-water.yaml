@@ -1,0 +1,750 @@
+# Cat water dispenser: ESP32 DevKit V1 (30-pin), ESPHome.
+# A pump refills the bowl from the tank, when it runs low and at set times.
+# The pump stays off until both scales are calibrated.
+
+esphome:
+  name: cat-water
+  friendly_name: Cat Water
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+# reboot_timeout 0s: losing Wi-Fi or Home Assistant must not restart the board.
+api:
+  encryption:
+    key: !secret cat_water_api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption: {}  # uses the api key above
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+
+time:
+  - platform: homeassistant
+    id: house_clock
+    on_time:
+      - seconds: 0
+        minutes: 0
+        hours: 0
+        then:
+          - lambda: |-
+              // Running average of daily use, for the days-left estimate.
+              float used = id(today_ml);
+              if (used > 1.0f) id(avg_ml) = id(avg_ml) < 1.0f ? used : 0.7f * id(avg_ml) + 0.3f * used;
+              id(today_ml) = 0;
+
+# Power meter on the backup battery's output. The battery reports nothing itself,
+# so its level is estimated from the energy it has given out.
+i2c:
+  sda: GPIO13
+  scl: GPIO4
+
+globals:
+  - {id: batt_wh, type: float, restore_value: true, initial_value: '20'}
+  - {id: outage_wh, type: float, restore_value: true, initial_value: '0'}
+  - {id: was_on_batt, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: avg_w, type: float, initial_value: '0.8'}
+  - {id: mains_s, type: uint32_t, initial_value: '0'}
+  - {id: test_day, type: int, restore_value: true, initial_value: '0'}
+  - {id: fresh_day, type: int, restore_value: true, initial_value: '0'}
+  - {id: wash_day, type: int, restore_value: true, initial_value: '0'}
+  - {id: tank_zero, type: float, restore_value: true, initial_value: '0'}
+  - {id: tank_k, type: float, restore_value: true, initial_value: '429'}
+  - {id: tank_cal, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: bowl_zero, type: float, restore_value: true, initial_value: '0'}
+  - {id: bowl_k, type: float, restore_value: true, initial_value: '859'}
+  - {id: bowl_cal, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: today_ml, type: float, restore_value: true, initial_value: '0'}
+  - {id: avg_ml, type: float, restore_value: true, initial_value: '0'}
+  - {id: tank_seen, type: uint32_t, initial_value: '0'}
+  - {id: bowl_seen, type: uint32_t, initial_value: '0'}
+  - {id: pumping, type: bool, initial_value: 'false'}
+  - {id: start_tank, type: float, initial_value: '0'}
+  - {id: start_bowl, type: float, initial_value: '0'}
+  - {id: prog_bowl, type: float, initial_value: '0'}
+  - {id: run_ms, type: uint32_t, initial_value: '0'}
+  - {id: prog_ms, type: uint32_t, initial_value: '0'}
+  - {id: low_since, type: uint32_t, initial_value: '0'}
+  - {id: hold_until, type: uint32_t, initial_value: '0'}
+  - {id: flow_flag, type: bool, initial_value: 'false'}
+  # A leak keeps the pump off until someone clears it, even through a power cut.
+  - {id: relay_flag, type: bool, restore_value: true, initial_value: 'false'}
+  - {id: pump_test, type: bool, initial_value: 'false'}
+  - {id: stuck_n, type: int, initial_value: '0'}
+  - {id: leak_reset, type: bool, initial_value: 'true'}
+  - {id: leak_flag, type: bool, restore_value: true, initial_value: 'false'}
+
+switch:
+  # Second cut-off: a relay in the pump's supply, separate from the MOSFET below.
+  - platform: gpio
+    id: pump_relay
+    pin: GPIO18
+    internal: true
+    restore_mode: ALWAYS_OFF
+  - platform: gpio
+    id: pump
+    pin: GPIO19
+    internal: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    name: Cleaning mode
+    id: cleaning
+    on_turn_on:
+      - lambda: |-
+          id(pump_test) = false;
+          id(run_pump_test).stop();
+          id(pump).turn_off();
+          id(pump_relay).turn_off();
+    icon: mdi:broom
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - {platform: template, name: Refill when low, id: auto_fill, optimistic: true, restore_mode: RESTORE_DEFAULT_ON}
+  - {platform: template, name: Refill 1 on, id: fill1_on, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, name: Refill 2 on, id: fill2_on, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, name: Light follows cats, id: auto_light, icon: mdi:cat, optimistic: true, restore_mode: RESTORE_DEFAULT_ON}
+
+output:
+  - platform: ledc
+    id: light_pwm
+    pin: GPIO22
+    frequency: 1000Hz
+
+light:
+  - platform: monochromatic
+    name: Cat light
+    id: cat_light
+    output: light_pwm
+    default_transition_length: 1500ms
+    restore_mode: ALWAYS_OFF
+
+status_led:
+  pin: GPIO2
+
+sensor:
+  - platform: hx711
+    id: tank_raw
+    internal: true
+    dout_pin: GPIO32
+    clk_pin: GPIO33
+    gain: 128
+    update_interval: 200ms
+    filters:
+      - median: {window_size: 5, send_every: 1, send_first_at: 1}
+    on_value:
+      - lambda: id(tank_seen) = millis();
+  - platform: hx711
+    id: bowl_raw
+    internal: true
+    dout_pin: GPIO25
+    clk_pin: GPIO26
+    gain: 128
+    update_interval: 200ms
+    filters:
+      - median: {window_size: 5, send_every: 1, send_first_at: 1}
+    on_value:
+      - lambda: id(bowl_seen) = millis();
+
+  # 1 g of water is 1 ml.
+  - platform: template
+    name: Water left
+    id: tank_w
+    unit_of_measurement: mL
+    icon: mdi:water
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (!id(tank_cal) || isnan(id(tank_raw).state) || millis() - id(tank_seen) > 3000) return NAN;
+      return (id(tank_raw).state - id(tank_zero)) / id(tank_k);
+  - platform: template
+    name: Water level
+    id: tank_pct
+    unit_of_measurement: '%'
+    icon: mdi:water-percent
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (isnan(id(tank_w).state)) return NAN;
+      return std::clamp(100.0f * id(tank_w).state / id(full_ml).state, 0.0f, 100.0f);
+  - platform: template
+    name: Water in bowl
+    id: bowl_w
+    unit_of_measurement: mL
+    icon: mdi:bowl
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (!id(bowl_cal) || isnan(id(bowl_raw).state) || millis() - id(bowl_seen) > 3000) return NAN;
+      return (id(bowl_raw).state - id(bowl_zero)) / id(bowl_k);
+  - platform: template
+    name: Pumped today
+    unit_of_measurement: mL
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(today_ml);
+  - platform: template
+    name: Days of water left
+    unit_of_measurement: d
+    icon: mdi:calendar-clock
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: |-
+      if (id(avg_ml) < 1.0f || isnan(id(tank_w).state)) return NAN;
+      return std::max(0.0f, id(tank_w).state) / id(avg_ml);
+
+  - platform: template
+    name: Days since fresh water
+    id: fresh_age
+    unit_of_measurement: d
+    icon: mdi:broom
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      auto t = id(house_clock).now();
+      if (!t.is_valid()) return NAN;
+      int day = t.timestamp / 86400;
+      if (id(fresh_day) == 0) id(fresh_day) = day;
+      return day - id(fresh_day);
+  - platform: template
+    name: Days since last wash
+    id: wash_age
+    unit_of_measurement: d
+    icon: mdi:broom
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      auto t = id(house_clock).now();
+      if (!t.is_valid()) return NAN;
+      int day = t.timestamp / 86400;
+      if (id(wash_day) == 0) id(wash_day) = day;
+      return day - id(wash_day);
+
+  - platform: template
+    name: Days since backup test
+    id: test_age
+    unit_of_measurement: d
+    icon: mdi:battery-check
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      auto t = id(house_clock).now();
+      if (!t.is_valid()) return NAN;
+      int day = t.timestamp / 86400;
+      if (id(test_day) == 0) id(test_day) = day;
+      return day - id(test_day);
+  - platform: ina226
+    address: 0x40
+    shunt_resistance: 0.01 ohm
+    max_current: 5A
+    update_interval: 1s
+    current: {id: batt_a, internal: true}
+    power: {id: batt_p, internal: true}
+  - platform: template
+    name: Battery level (estimate)
+    id: batt_pct
+    unit_of_measurement: '%'
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      if (isnan(id(batt_p).state)) return NAN;
+      return std::clamp(100.0f * id(batt_wh) / id(batt_full).state, 0.0f, 100.0f);
+  - platform: template
+    name: Battery time left (estimate)
+    unit_of_measurement: h
+    icon: mdi:battery-clock
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      if (isnan(id(batt_p).state) || id(avg_w) < 0.05f) return NAN;
+      return id(batt_wh) / id(avg_w);
+  # After a full run-down test, copy this figure into "Battery usable energy".
+  - platform: template
+    name: Energy used in last outage
+    unit_of_measurement: Wh
+    icon: mdi:lightning-bolt
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: return id(outage_wh);
+
+text_sensor:
+  - platform: template
+    name: Water ratio
+    icon: mdi:scale-balance
+    update_interval: 10s
+    lambda: |-
+      if (isnan(id(tank_w).state)) return std::string("Not calibrated or scale fault");
+      char b[48];
+      snprintf(b, sizeof(b), "%.0f of %.0f mL", std::max(0.0f, id(tank_w).state), id(full_ml).state);
+      return std::string(b);
+  - platform: template
+    name: Last refill result
+    id: result_txt
+    icon: mdi:message-text
+
+binary_sensor:
+  - platform: template
+    name: Water low
+    device_class: problem
+    lambda: |-
+      if (isnan(id(tank_pct).state)) return {};
+      return id(tank_pct).state <= id(low_pct).state;
+    filters:
+      - delayed_on: 60s
+      - delayed_off: 60s
+  - platform: template
+    name: Pump problem
+    device_class: problem
+    lambda: return id(flow_flag);
+  - platform: template
+    name: Leak
+    device_class: moisture
+    lambda: return id(leak_flag);
+  - platform: template
+    name: Bowl missing
+    device_class: problem
+    lambda: |-
+      if (isnan(id(bowl_w).state)) return {};
+      return id(bowl_w).state < -id(missing_g).state;
+    filters:
+      - delayed_on: 60s
+  - platform: template
+    name: Scale fault
+    device_class: problem
+    lambda: |-
+      return millis() - id(tank_seen) > 10000 || millis() - id(bowl_seen) > 10000;
+  - platform: gpio
+    pin: {number: GPIO14, mode: {input: true, pullup: true}, inverted: true}
+    id: leak_pads
+    internal: true
+    filters:
+      - delayed_on: 300ms
+    on_press:
+      - lambda: |-
+          id(pump).turn_off();
+          id(pump_relay).turn_off();
+          id(pump_test) = false;
+          id(run_pump_test).stop();
+          id(leak_flag) = true;
+          global_preferences->sync();
+  - platform: gpio
+    pin: GPIO23
+    name: Cat nearby
+    device_class: motion
+    filters:
+      - delayed_off: 20s
+    on_press:
+      - if:
+          condition: {switch.is_on: auto_light}
+          then:
+            - light.turn_on: {id: cat_light, brightness: !lambda 'return (id(on_batt).state ? std::min(10.0f, id(light_pct).state) : id(light_pct).state) / 100.0f;'}
+    on_release:
+      - if:
+          condition: {switch.is_on: auto_light}
+          then:
+            - light.turn_off: {id: cat_light, transition_length: 4s}
+  - platform: template
+    name: Water change due
+    icon: mdi:broom
+    lambda: |-
+      if (isnan(id(fresh_age).state)) return {};
+      return id(fresh_age).state >= id(fresh_every).state;
+  - platform: template
+    name: Wash due
+    icon: mdi:broom
+    lambda: |-
+      if (isnan(id(wash_age).state)) return {};
+      return id(wash_age).state >= id(wash_every).state;
+  - platform: template
+    name: Battery low
+    device_class: problem
+    lambda: |-
+      if (isnan(id(batt_pct).state)) return {};
+      return id(on_batt).state && id(batt_pct).state < 25.0f;
+  - platform: template
+    name: Battery meter fault
+    device_class: problem
+    lambda: return isnan(id(batt_p).state);
+    filters:
+      - delayed_on: 60s
+  # The battery reports nothing itself, so it needs a hand test every three months.
+  - platform: template
+    name: Backup test due
+    icon: mdi:battery-check
+    lambda: |-
+      if (isnan(id(test_age).state)) return {};
+      return id(test_age).state >= 90;
+  # USB power is read through a 10k/15k divider; low means the backup battery is in use.
+  - platform: gpio
+    pin: {number: GPIO34, inverted: true}
+    name: Running on battery
+    id: on_batt
+    device_class: problem
+    filters:
+      - delayed_on: 5s
+      - delayed_off: 5s
+  # Reads the voltage at the pump itself, after its relay.
+  - platform: gpio
+    pin: GPIO36
+    id: pump_live
+    internal: true
+    filters:
+      - delayed_on: 50ms
+      - delayed_off: 50ms
+  - platform: template
+    name: Pump relay fault
+    device_class: problem
+    lambda: return id(relay_flag);
+  # Back button: a short press refills the bowl, holding for 3 seconds toggles cleaning mode.
+  - platform: gpio
+    pin: {number: GPIO27, mode: {input: true, pullup: true}, inverted: true}
+    id: back_button
+    internal: true
+    filters:
+      - delayed_on_off: 30ms
+    on_click:
+      - min_length: 50ms
+        max_length: 1s
+        then:
+          - script.execute: start_fill
+      - min_length: 3s
+        max_length: 10s
+        then:
+          - switch.toggle: cleaning
+
+number:
+  - {platform: template, name: Fill bowl to, id: target_ml, unit_of_measurement: mL, min_value: 50, max_value: 250, step: 10, initial_value: 210, optimistic: true, restore_value: true, mode: box}
+  - {platform: template, name: Refill below, id: refill_ml, unit_of_measurement: mL, min_value: 20, max_value: 200, step: 10, initial_value: 100, optimistic: true, restore_value: true, mode: box}
+  - {platform: template, name: Change water every, id: fresh_every, unit_of_measurement: d, min_value: 1, max_value: 60, step: 1, initial_value: 3, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Wash every, id: wash_every, unit_of_measurement: d, min_value: 1, max_value: 60, step: 1, initial_value: 7, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Battery usable energy, id: batt_full, unit_of_measurement: Wh, min_value: 5, max_value: 60, step: 0.5, initial_value: 20, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Cat light brightness, id: light_pct, unit_of_measurement: '%', min_value: 5, max_value: 100, step: 5, initial_value: 30, optimistic: true, restore_value: true, entity_category: config}
+  - {platform: template, name: Full tank, id: full_ml, unit_of_measurement: mL, min_value: 1000, max_value: 6000, step: 50, initial_value: 5000, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Low water alert at, id: low_pct, unit_of_measurement: '%', min_value: 5, max_value: 50, step: 1, initial_value: 20, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Bowl missing below, id: missing_g, unit_of_measurement: g, min_value: 20, max_value: 500, step: 5, initial_value: 60, optimistic: true, restore_value: true, mode: box, entity_category: config}
+  - {platform: template, name: Calibration weight, id: cal_g, unit_of_measurement: g, min_value: 100, max_value: 5000, step: 1, initial_value: 1000, optimistic: true, restore_value: true, mode: box, entity_category: config}
+
+datetime:
+  - platform: template
+    type: time
+    name: Refill 1 time
+    time_id: house_clock
+    optimistic: true
+    restore_value: true
+    initial_value: "07:00:00"
+    on_time:
+      - if:
+          condition: {switch.is_on: fill1_on}
+          then:
+            - script.execute: start_fill
+  - platform: template
+    type: time
+    name: Refill 2 time
+    time_id: house_clock
+    optimistic: true
+    restore_value: true
+    initial_value: "18:00:00"
+    on_time:
+      - if:
+          condition: {switch.is_on: fill2_on}
+          then:
+            - script.execute: start_fill
+
+button:
+  - platform: template
+    name: Refill now
+    icon: mdi:water-pump
+    on_press:
+      - script.execute: start_fill
+  - platform: template
+    name: Water changed
+    icon: mdi:check
+    on_press:
+      - lambda: |-
+          auto t = id(house_clock).now();
+          if (t.is_valid()) id(fresh_day) = t.timestamp / 86400;
+      - component.update: fresh_age
+  - platform: template
+    name: Water unit washed
+    icon: mdi:check
+    on_press:
+      - lambda: |-
+          auto t = id(house_clock).now();
+          if (t.is_valid()) id(wash_day) = t.timestamp / 86400;
+      - component.update: wash_age
+  - platform: template
+    name: Backup tested
+    icon: mdi:battery-check
+    on_press:
+      - lambda: |-
+          auto t = id(house_clock).now();
+          if (t.is_valid()) id(test_day) = t.timestamp / 86400;
+      - component.update: test_age
+  # Each cut-off must stop the pump by itself, so each is tried alone first.
+  - platform: template
+    name: Pump cut-off test
+    icon: mdi:shield-check
+    on_press:
+      - if:
+          condition:
+            lambda: |-
+              return !id(pumping) && !id(cleaning).state && !id(leak_flag) && !id(leak_pads).state && !id(relay_flag);
+          then:
+            - script.execute: run_pump_test
+          else:
+            - lambda: id(result_txt).publish_state("Pump test not started. Turn cleaning mode off and clear any alerts");
+  - platform: template
+    name: Clear alerts
+    icon: mdi:bell-off
+    on_press:
+      - lambda: |-
+          // A leak stays on while the pads are still wet.
+          if (!id(leak_pads).state) id(leak_flag) = false;
+          id(flow_flag) = false;
+          id(relay_flag) = false;
+          global_preferences->sync();
+          id(leak_reset) = true;
+          id(hold_until) = 0;
+  - platform: template
+    name: Set tank as full
+    entity_category: config
+    on_press:
+      - lambda: |-
+          float w = id(tank_w).state;
+          if (!isnan(w) && w >= 1000 && w <= 6000) id(full_ml).make_call().set_value(roundf(w / 50) * 50).perform();
+  - platform: template
+    name: "Tank scale: zero (empty tank on)"
+    entity_category: config
+    on_press:
+      - lambda: if (!isnan(id(tank_raw).state)) id(tank_zero) = id(tank_raw).state;
+  - platform: template
+    name: "Tank scale: calibrate (weight added)"
+    entity_category: config
+    on_press:
+      - lambda: |-
+          float d = id(tank_raw).state - id(tank_zero);
+          if (isnan(d) || fabsf(d) < 10000) { id(result_txt).publish_state("Tank calibration failed: no weight seen"); return; }
+          id(tank_k) = d / id(cal_g).state;
+          id(tank_cal) = true;
+          id(result_txt).publish_state("Tank scale calibrated");
+  - platform: template
+    name: "Bowl scale: zero (empty bowl on)"
+    entity_category: config
+    on_press:
+      - lambda: if (!isnan(id(bowl_raw).state)) id(bowl_zero) = id(bowl_raw).state;
+  - platform: template
+    name: "Bowl scale: calibrate (weight added)"
+    entity_category: config
+    on_press:
+      - lambda: |-
+          float d = id(bowl_raw).state - id(bowl_zero);
+          if (isnan(d) || fabsf(d) < 10000) { id(result_txt).publish_state("Bowl calibration failed: no weight seen"); return; }
+          id(bowl_k) = d / id(cal_g).state;
+          id(bowl_cal) = true;
+          id(result_txt).publish_state("Bowl scale calibrated");
+
+script:
+  - id: run_pump_test
+    mode: single
+    then:
+      - lambda: |-
+          id(pump_test) = true;
+          id(leak_reset) = true;
+          id(result_txt).publish_state("Pump test, relay only. The pump must stay still");
+      - switch.turn_on: pump_relay
+      - delay: 10s
+      - switch.turn_off: pump_relay
+      - delay: 2s
+      - lambda: id(result_txt).publish_state("Pump test, MOSFET only. The pump must stay still");
+      - switch.turn_on: pump
+      - delay: 10s
+      - switch.turn_off: pump
+      - delay: 2s
+      - lambda: id(result_txt).publish_state("Pump test, both on. The pump should turn");
+      - switch.turn_on: pump_relay
+      - delay: 100ms
+      - switch.turn_on: pump
+      - delay: 3s
+      - switch.turn_off: pump
+      - delay: 100ms
+      - switch.turn_off: pump_relay
+      - lambda: |-
+          id(pump_test) = false;
+          id(leak_reset) = true;
+          id(result_txt).publish_state("Pump test finished");
+  - id: start_fill
+    mode: single
+    then:
+      - lambda: |-
+          if (id(pumping) || id(pump_test)) return;
+          auto refuse = [](const char *why) { id(result_txt).publish_state(std::string("Not refilled: ") + why); };
+          uint32_t now = millis();
+          if (id(cleaning).state) { refuse("cleaning mode is on"); return; }
+          if (id(leak_flag) || id(leak_pads).state) { refuse("leak detected"); return; }
+          if (id(relay_flag)) { refuse("pump relay fault"); return; }
+          if (!id(tank_cal) || !id(bowl_cal)) { refuse("scales not calibrated"); return; }
+          if (isnan(id(tank_raw).state) || isnan(id(bowl_raw).state) ||
+              now - id(tank_seen) > 3000 || now - id(bowl_seen) > 3000) { refuse("scale fault"); return; }
+          float t = (id(tank_raw).state - id(tank_zero)) / id(tank_k);
+          float b = (id(bowl_raw).state - id(bowl_zero)) / id(bowl_k);
+          if (b < -id(missing_g).state) { refuse("bowl missing"); return; }
+          if (b > 500.0f) { refuse("a cat is on the bowl"); return; }
+          if (b >= id(target_ml).state - 5.0f) { id(result_txt).publish_state("Skipped: bowl is already full"); return; }
+          if (t < 150.0f) { refuse("tank is nearly empty"); return; }
+          id(start_tank) = t;
+          id(start_bowl) = b;
+          id(prog_bowl) = b;
+          id(run_ms) = id(prog_ms) = now;
+          id(pumping) = true;
+          id(pump_relay).turn_on();
+      - delay: 100ms
+      - lambda: if (id(pumping) && id(pump_relay).state && !id(leak_flag) && !id(cleaning).state) id(pump).turn_on();
+
+  # 0 done, 1 no flow, 2 leak, 3 bowl moved, 4 scale fault, 5 cleaning mode, 6 too slow, 7 water missing, 8 tank low, 9 cat on bowl, 10 relay fault
+  - id: end_fill
+    parameters:
+      code: int
+      grams_moved: float
+    mode: queued
+    then:
+      - lambda: |-
+          id(pump).turn_off();
+          // A fault drops both cut-offs at once; a normal stop lets the MOSFET switch first.
+          if (code != 0) id(pump_relay).turn_off();
+          id(pumping) = false;
+          id(leak_reset) = true;
+          float got = std::max(0.0f, grams_moved);
+          id(today_ml) += got;
+          const char *why[] = {"", "no water is reaching the bowl", "leak detected", "bowl was moved", "scale fault",
+                               "cleaning mode turned on", "pump is too slow", "water left the tank but missed the bowl", "tank is nearly empty",
+                               "a cat leaned on the bowl",
+                               "pump relay fault"};
+          char b[96];
+          if (code == 0) {
+            id(flow_flag) = false;
+            snprintf(b, sizeof(b), "Added %.0f mL", got);
+          } else {
+            if (code == 1 || code == 4 || code == 6) id(flow_flag) = true;
+            if (code == 2 || code == 7) id(leak_flag) = true;
+            // Wait before the automatic refill tries again: 2 minutes for a cat, else half an hour.
+            id(hold_until) = millis() + (code == 9 ? 120000 : 1800000);
+            snprintf(b, sizeof(b), "Stopped after %.0f mL: %s", got, why[code]);
+          }
+          id(result_txt).publish_state(b);
+      - delay: 100ms
+      - lambda: if (!id(pumping) && !id(pump_test)) id(pump_relay).turn_off();
+
+interval:
+  # The pump's supply must be dead whenever its relay is off.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          id(stuck_n) = id(pump_live).state && !id(pump_relay).state ? id(stuck_n) + 1 : 0;
+          if (id(stuck_n) >= 5 && !id(relay_flag)) {
+            id(relay_flag) = true;
+            id(pump_test) = false;
+            id(run_pump_test).stop();
+            id(pump).turn_off();
+            global_preferences->sync();
+            id(result_txt).publish_state("Pump has power when it should not. Switch off at the back");
+          }
+  - interval: 10s
+    then:
+      - lambda: |-
+          const float p = id(batt_p).state;
+          if (isnan(p) || !id(on_batt).has_state()) return;
+          id(avg_w) = 0.95f * id(avg_w) + 0.05f * std::max(0.0f, p);
+          const float full = id(batt_full).state;
+          if (id(on_batt).state) {
+            if (!id(was_on_batt)) id(outage_wh) = 0;
+            const float used = std::max(0.0f, p) * 10.0f / 3600.0f;
+            id(outage_wh) += used;
+            id(batt_wh) = std::max(0.0f, id(batt_wh) - used);
+            id(mains_s) = 0;
+          } else {
+            // Charging can't be measured: count up at about 3 W, and call it full after 10 hours.
+            id(mains_s) += 10;
+            id(batt_wh) = id(mains_s) >= 36000 ? full : std::min(full, id(batt_wh) + 3.0f * 10.0f / 3600.0f);
+          }
+          id(was_on_batt) = id(on_batt).state;
+  - interval: 200ms
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          bool fresh = !isnan(id(tank_raw).state) && !isnan(id(bowl_raw).state) &&
+                       now - id(tank_seen) <= 3000 && now - id(bowl_seen) <= 3000;
+          float t = fresh ? (id(tank_raw).state - id(tank_zero)) / id(tank_k) : 0.0f;
+          float b = fresh ? (id(bowl_raw).state - id(bowl_zero)) / id(bowl_k) : 0.0f;
+
+          if (id(pumping)) {
+            float got = id(prog_bowl) - id(start_bowl);
+            if (id(relay_flag)) { id(end_fill).execute(10, got); return; }
+            if (id(leak_flag)) { id(end_fill).execute(2, got); return; }
+            if (id(cleaning).state) { id(end_fill).execute(5, got); return; }
+            if (!fresh) { id(end_fill).execute(4, got); return; }
+            if (b < -id(missing_g).state) { id(end_fill).execute(3, got); return; }
+            // A sudden jump past full is a cat leaning on the bowl, not water.
+            if (b > id(target_ml).state + 60.0f) { id(end_fill).execute(9, got); return; }
+            if (b >= id(target_ml).state) { id(end_fill).execute(0, b - id(start_bowl)); return; }
+            if (t < 100.0f) { id(end_fill).execute(8, got); return; }
+            // Far more has left the tank than arrived in the bowl.
+            if ((id(start_tank) - t) - (b - id(start_bowl)) > 60.0f) { id(end_fill).execute(7, got); return; }
+            if (b >= id(prog_bowl) + 3.0f) { id(prog_bowl) = b; id(prog_ms) = now; }
+            if (now - id(prog_ms) > 40000) { id(end_fill).execute(1, got); return; }
+            if (now - id(run_ms) > 480000) { id(end_fill).execute(6, got); return; }
+            return;
+          }
+
+          // Automatic refill: the bowl must stay low for 30 seconds first.
+          bool low = fresh && id(bowl_cal) && id(tank_cal) && id(auto_fill).state && !id(cleaning).state &&
+                     !id(leak_flag) && !id(relay_flag) && !id(pump_test) && t >= 150.0f && b < id(refill_ml).state && b > -id(missing_g).state;
+          if (!low) { id(low_since) = 0; return; }
+          if (id(low_since) == 0) id(low_since) = now;
+          if (now - id(low_since) < 30000) return;
+          if (id(hold_until) != 0 && (int32_t) (now - id(hold_until)) < 0) return;
+          id(hold_until) = 0;
+          id(low_since) = 0;
+          id(start_fill).execute();
+  # Water leaving the tank while the pump is off: more than 60 g in 10 minutes or 150 g in 6 hours.
+  - interval: 60s
+    then:
+      - lambda: |-
+          static float last_10[10];
+          static int count = 0, strikes = 0;
+          static uint32_t minutes = 0;
+          static float six_hour_ref = 0, previous = 0;
+          const uint32_t now = millis();
+          const bool ok = id(tank_cal) && !isnan(id(tank_raw).state) && now - id(tank_seen) <= 3000 &&
+                          !id(cleaning).state && !id(pumping) && !id(pump_test);
+          const float t = ok ? (id(tank_raw).state - id(tank_zero)) / id(tank_k) : 0.0f;
+          // Start again after a refill, a lifted tank, pumping or cleaning.
+          if (!ok || id(leak_reset) || t < -100.0f || (count > 0 && (t > previous + 30.0f || t < previous - 800.0f))) {
+            id(leak_reset) = false;
+            count = strikes = 0;
+            minutes = 0;
+            return;
+          }
+          if (count == 0) six_hour_ref = t;
+          const float ten_ago = count == 0 ? t : last_10[count < 10 ? 0 : count % 10];
+          last_10[count % 10] = t;
+          count = count >= 19 ? 10 : count + 1;
+          previous = t;
+          if (++minutes >= 360) { minutes = 0; six_hour_ref = std::min(six_hour_ref, t + 150.0f); if (six_hour_ref - t < 150.0f) six_hour_ref = t; }
+          strikes = (ten_ago - t > 60.0f || six_hour_ref - t > 150.0f) ? strikes + 1 : 0;
+          if (strikes >= 2 && !id(leak_flag)) {
+            id(leak_flag) = true;
+            global_preferences->sync();
+            id(result_txt).publish_state("Leak: the tank lost water while the pump was off");
+          }
