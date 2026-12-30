@@ -86,9 +86,29 @@ Quantities cover **one feeder and one water dispenser**.
 | 32 | Stick-on rubber feet, 12 mm |
 | 40 | Cable ties, 2.5 mm |
 | 1 | Food-safe silica gel sachet, 10 g |
-| 157 | Screws, M3 to M5, plus 3.5 mm for plastic |
+| 157 | Screws, listed below |
 
-The full screw sizes will be added after the PETG fit test.
+### Screws
+
+There are 157 screws in 15 types. Buy them after the fit test passes on the printer you'll use for the final parts. Don't swap in a different length: longer screws can poke through, and shorter ones may not hold.
+
+| Qty | Size and head | Note |
+|---:|---|---|
+| 10 | M5 × 12 button head |  |
+| 10 | M4 × 16 socket cap |  |
+| 14 | M4 × 14 button head | Stainless |
+| 5 | M4 × 6 set screw | Stainless |
+| 8 | M3 × 20 socket cap |  |
+| 14 | M3 × 16 socket cap |  |
+| 18 | M3 × 12 socket cap |  |
+| 2 | M3 × 10 socket cap |  |
+| 11 | M3 × 16 countersunk |  |
+| 37 | M3 × 10 countersunk |  |
+| 4 | M3 × 8 countersunk | Stainless, for the tank carrier |
+| 4 | M3 × 6 countersunk |  |
+| 8 | M3 × 10 button head |  |
+| 8 | M3 × 8 button head |  |
+| 4 | 3.5 × 10 mm pan head | For plastic |
 
 ## 5. Filament
 
