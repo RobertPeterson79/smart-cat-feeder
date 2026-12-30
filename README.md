@@ -81,6 +81,7 @@ Each of these still needs to be tested on the real hardware.
 | [home-assistant/](home-assistant) | Phone alerts and dashboard card |
 | [hardware/parts-list.md](hardware/parts-list.md) | Parts for both units |
 | [hardware/pin-list.md](hardware/pin-list.md) | What each ESP32 pin does |
+| [hardware/test-checklist.md](hardware/test-checklist.md) | Switch, battery, and motor tests, with pass and fail limits |
 
 3D print files and a wiring diagram will be added after testing. Real passwords and keys belong in your own `secrets.yaml` file, which is never uploaded.
 
