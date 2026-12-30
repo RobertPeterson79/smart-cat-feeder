@@ -4,6 +4,10 @@
 
 I'm building an automatic feeder and a separate water dispenser for our two cats. The feeder measures food by weight, and both units will report to Home Assistant.
 
+<img src="images/design-feeder-and-water.png" width="720" alt="3D design of a sage green and cream cat feeder with two bowls, next to a matching water dispenser with one bowl">
+
+*The 3D design, with the feeder on the left and the water dispenser on the right. This isn't a photo of a finished build.*
+
 <img src="images/2026-12-29-petg-door-fit.jpg" width="480" alt="Sage green battery door fitted in a black test frame">
 
 *The battery door in its test frame. See the [build log](BUILD-LOG.md) for the full story.*
@@ -32,6 +36,18 @@ Both units are designed to:
 - run on a backup battery if the power goes out
 - send phone alerts for problems, low supplies, and cleaning
 - turn on a soft light when a cat comes near
+
+## The design
+
+Select a picture to see it full size. "Designed to" marks features that still need testing.
+
+### Feeder
+
+![Labeled 3D design of the cat feeder, showing the locking lid, food hopper, motion sensor, two-way chute, two steel bowls, drip tray, and spill drain](images/design-feeder-labeled.png)
+
+### Water dispenser
+
+![Labeled 3D design of the water dispenser, showing the locking lid, water tank, motion sensor, spout, steel bowl, drip tray, spill drain, and weighted base](images/design-water-dispenser-labeled.png)
 
 ## How a meal should work
 
